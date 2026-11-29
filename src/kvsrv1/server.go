@@ -49,9 +49,9 @@ func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 	if v, ok := kv.data[k]; ok {
 		reply.Value = v.value
 		reply.Version = v.version
-		reply.Err = "OK"
+		reply.Err = rpc.OK
 	} else {
-		reply.Err = "ErrNoKey"
+		reply.Err = rpc.ErrNoKey
 	}
 }
 
@@ -68,15 +68,20 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	if v, ok := kv.data[k]; !ok {
 		if args.Version == 0 {
 			v.value = args.Value
+			v.version = 1
 			kv.data[k] = v
+			reply.Err = rpc.OK
 		} else {
-			reply.Err = "ErrNokey"
+			reply.Err = rpc.ErrNoKey
 		}
 	} else {
 		if args.Version != v.version {
-			reply.Err = "ErrVersion"
+			reply.Err = rpc.ErrVersion
 		} else {
 			v.value = args.Value
+			v.version++
+			kv.data[k] = v
+			reply.Err = rpc.OK
 		}
 	}
 }

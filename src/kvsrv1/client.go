@@ -28,27 +28,20 @@ func MakeClerk(clnt *tester.Clnt, server string) kvtest.IKVClerk {
 // 必须与 RPC handler 函数声明的参数类型一致。
 // 此外，reply 必须以指针形式传入。
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-	// You will have to modify this function.
-	args := rpc.GetArgs{
-		Key: key,
-	}
-	reply := rpc.GetReply{}
-
+	args := rpc.GetArgs{Key: key}
 	for {
+		reply := rpc.GetReply{}
 		ok := ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply)
-		if ok {
-			break
+		if !ok {
+			continue
 		}
 		switch reply.Err {
-		case "OK":
+		case rpc.OK:
 			return reply.Value, reply.Version, rpc.OK
-		case "ErrNoKey":
+		case rpc.ErrNoKey:
 			return "", 0, rpc.ErrNoKey
-		default:
-			return
 		}
 	}
-
 }
 
 // Put 仅在请求中的 version 与服务端该 key 的 version 匹配时，
@@ -69,26 +62,30 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // 必须与 RPC handler 函数声明的参数类型一致。
 // 此外，reply 必须以指针形式传入。
 func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
 	args := rpc.PutArgs{
 		Key:     key,
 		Value:   value,
 		Version: version,
 	}
-	reply := rpc.PutReply{}
-
+	retried := false
 	for {
+		reply := rpc.PutReply{}
 		ok := ck.clnt.Call(ck.server, "KVServer.Put", &args, &reply)
-		if ok {
-			break
+		if !ok {
+			retried = true
+			continue
 		}
-	}
-	switch reply.Err {
-	case "OK":
-		return rpc.OK
-	case "ErrNoKey":
-		return rpc.ErrNoKey
-	case "ErrVersion":
-		return rpc.ErrVersion
+		switch reply.Err {
+		case rpc.OK:
+			return rpc.OK
+		case rpc.ErrNoKey:
+			return rpc.ErrNoKey
+		case rpc.ErrVersion:
+			if retried {
+				return rpc.ErrMaybe
+			}
+			return rpc.ErrVersion
+		}
+		retried = true
 	}
 }
