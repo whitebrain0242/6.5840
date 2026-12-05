@@ -7,7 +7,6 @@ package raft
 // In addition,  Make() creates a new raft peer that implements the
 // raft interface.
 
-
 import (
 	//	"bytes"
 	"math/rand"
@@ -17,31 +16,55 @@ import (
 	//	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
+const (
+	Follower  = 0
+	Candidate = 1
+	Leader    = 2
+)
+const (
+	heartbeatInterval  = 100 * time.Millisecond
+	electionTimeoutMin = 300 * time.Millisecond
+	electionTimeoutMax = 600 * time.Millisecond
+)
 
+// 节点的状态
 // A Go object implementing a single Raft peer.
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
-	peers     []*labrpc.ClientEnd // RPC end points of all peers
-	persister *tester.Persister   // Object to hold this peer's persisted state
-	me        int                 // this peer's index into peers[]
+	peers     []*labrpc.ClientEnd // 节点数组,下标就是编号,就是给i号节点发消息的通道,包含自己
+	persister *tester.Persister   // 持久化存储
+	me        int                 // 自己是几号
 
-	// Your data here (3A, 3B, 3C).
-	// Look at the paper's Figure 2 for a description of what
-	// state a Raft server must maintain.
-
+	currentTerm      int
+	votedFor         int //判断是否投票过?
+	role             int
+	electionDeadline time.Time
 }
 
-// return currentTerm and whether this server
-// believes it is the leader.
+//代办
+/*
+返回一个current term,用来给测试,看谁是leader
+*/
 func (rf *Raft) GetState() (int, bool) {
 
 	var term int
 	var isleader bool
 	// Your code here (3A).
 	return term, isleader
+}
+
+/*
+引入三个角色转换函数,角色变化就在这里
+*/
+
+// 随机报警时间
+func (rf *Raft) resetElectionDeadline() {
+	timeout := electionTimeoutMin +
+		time.Duration(rand.Int63n(int64(electionTimeoutMax-electionTimeoutMin)))
+	rf.electionDeadline = time.Now().Add(timeout)
 }
 
 // save Raft's persistent state to stable storage,
@@ -61,7 +84,6 @@ func (rf *Raft) persist() {
 	// raftstate := w.Bytes()
 	// rf.persister.Save(raftstate, nil)
 }
-
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
@@ -90,7 +112,6 @@ func (rf *Raft) PersistBytes() int {
 	return rf.persister.RaftStateSize()
 }
 
-
 // the service says it has created a snapshot that has
 // all info up to and including index. this means the
 // service no longer needs the log through (and including)
@@ -100,19 +121,22 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 
 }
 
-
-// example RequestVote RPC arguments structure.
-// field names must start with capital letters!
+// 投票选举
+// 发起选举的人的参数,给其他节点发送
 type RequestVoteArgs struct {
-	// Your data here (3A, 3B).
+	Term         int
+	CandidateId  int
+	LastLogIndex int //日志的最后一条索引,3bi里面日志更新的才能当选
+	LastLogTerm  int //日志的最后一条term
 }
 
-// example RequestVote RPC reply structure.
-// field names must start with capital letters!
+// 其他节点的投票结果返回给发起者
 type RequestVoteReply struct {
-	// Your data here (3A).
+	Term        int //当前term
+	VoteGranted int //我是否投票给你
 }
 
+// todo
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
@@ -150,7 +174,6 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 	return ok
 }
 
-
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
 // server isn't the leader, returns false. otherwise start the
@@ -161,24 +184,25 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 // the first return value is the index that the command will appear at
 // if it's ever committed. the second return value is the current
 // term. the third return value is true if this server believes it is
-// the leader.
+// the leader.//在当前term,我是不是leader,如果不是返回false,如果是,命令追加到i日志,立即返回,后台复制
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	index := -1
 	term := -1
 	isLeader := true
 
 	// Your code here (3B).
-
-
 	return index, term, isLeader
 }
 
+/*
+如果是leader:给每一个节点发送心跳和日志
+如果不是i并且超时,选举leader,变成ncandidate
+*/
 func (rf *Raft) ticker() {
 	for true {
 
 		// Your code here (3A)
 		// Check if a leader election should be started.
-
 
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
@@ -187,15 +211,13 @@ func (rf *Raft) ticker() {
 	}
 }
 
-// the service or tester wants to create a Raft server. the ports
-// of all the Raft servers (including this one) are in peers[]. this
-// server's port is peers[me]. all the servers' peers[] arrays
-// have the same order. persister is a place for this server to
-// save its persistent state, and also initially holds the most
-// recent saved state, if any. applyCh is a channel on which the
-// tester or service expects Raft to send ApplyMsg messages.
-// Make() must return quickly, so it should start goroutines
-// for any long-running work.
+/*
+	构造函数:
+
+1. 初始化状态
+2. 磁盘恢复(3c)
+3. 启动后台goroutine
+*/
 func Make(peers []*labrpc.ClientEnd, me int,
 	persister *tester.Persister, applyCh chan raftapi.ApplyMsg) raftapi.Raft {
 	rf := &Raft{}
@@ -203,14 +225,15 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.persister = persister
 	rf.me = me
 
-	// Your initialization code here (3A, 3B, 3C).
+	// 1. 初始化状态
+	rf.role = Follower
+	rf.resetElectionDeadline()
 
-	// initialize from state persisted before a crash
+	// 2. 磁盘恢复(3c)
 	rf.readPersist(persister.ReadRaftState())
 
-	// start ticker goroutine to start elections
+	// 3. 启动后台goroutine
 	go rf.ticker()
-
 
 	return rf
 }
