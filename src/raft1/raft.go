@@ -55,7 +55,11 @@ type Raft struct {
 	nextIndex   []int      //下一次要从哪里开始给这个副本发送
 	matchIndex  []int
 	replSignal  []chan struct{} //每一个副本一个信号channel,唤醒replicator
+	applySignal chan struct{}
 	commitIndex int
+
+	lastApplied int                   // 已经交给状态机到哪了
+	applyCh     chan raftapi.ApplyMsg // 交给上层状态机的通道
 }
 
 /*
@@ -73,6 +77,15 @@ func (rf *Raft) GetState() (int, bool) {
 */
 func (rf *Raft) lastLogIndex() int {
 	return len(rf.log) - 1
+}
+
+/*
+最后一条日志的 term。
+空日志时哨兵的 Term 是 0,正好表示"我什么都没有"。
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) lastLogTerm() int {
+	return rf.log[rf.lastLogIndex()].Term
 }
 
 /*
@@ -231,7 +244,12 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
 	}
-	if rf.votedFor == -1 || rf.votedFor == args.CandidateId {
+	// 候选人的日志必须至少和我一样新。
+	// 否则投给它 → 它可能把已提交的条目覆盖掉(破坏 Leader Completeness)。
+	upToDate := args.LastLogTerm > rf.lastLogTerm() ||
+		(args.LastLogTerm == rf.lastLogTerm() && args.LastLogIndex >= rf.lastLogIndex())
+
+	if upToDate && (rf.votedFor == -1 || rf.votedFor == args.CandidateId) {
 		rf.votedFor = args.CandidateId
 		rf.resetElectionDeadline()
 		reply.VoteGranted = true
@@ -269,9 +287,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	reply.LastIndex = args.PrevLogIndex + len(args.Entries)
 
 	//更新副本的同步索引,之提交副本同步的部分
-	if args.LeaderCommit > rf.commitIndex {
-		rf.commitIndex = min(args.LeaderCommit, reply.LastIndex)
-	}
+	rf.setCommitIndex(min(args.LeaderCommit, reply.LastIndex))
 }
 
 /*
@@ -319,13 +335,108 @@ func (rf *Raft) fillConflictInfo(prevIndex int, reply *AppendEntriesReply) {
 	reply.ConflictIndex = first
 }
 
+/*
+有多少个副本同步到index
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) hasMajority(n int) bool {
+	count := 1 // Leader 自己一定有(它的日志最全)
+	for peer := range rf.peers {
+		if peer == rf.me {
+			continue
+		}
+		if rf.matchIndex[peer] >= n {
+			count++
+		}
+	}
+	return count >= len(rf.peers)/2+1
+}
+
+/*
+通知 applier:有新提交了,可以交付给状态机了。
+容量 1 + 非阻塞发送,所以永远不会卡住。
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) signalApplier() {
+	select {
+	case rf.applySignal <- struct{}{}:
+	default: // 已经有待处理的信号了
+	}
+}
+
+/*
+设置 commitIndex。只能前进,不能后退。
+变了就通知 applier。
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) setCommitIndex(n int) {
+	if n <= rf.commitIndex {
+		return
+	}
+	rf.commitIndex = n
+	rf.signalApplier()
+}
+
+/*
+推进 commitIndex。
+规则(Figure 8),对每个候选 N:
+ 1. 多数派的 matchIndex >= N
+ 2. log[N].Term == currentTerm   ← 命门
+
+从后往前找,找到第一个满足的就停 —— 它前面的老条目搭车被提交。
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) advanceCommitIndex() {
+	for n := rf.lastLogIndex(); n > rf.commitIndex; n-- {
+		if rf.log[n].Term != rf.currentTerm {
+			continue // 这条是老任期的,不能靠它提交
+		}
+		if !rf.hasMajority(n) {
+			continue // 还没到多数派
+		}
+		rf.setCommitIndex(n)
+		return
+	}
+}
+
+/*
+唯一的 applier goroutine:把已提交的日志按 index 顺序交给状态机。
+必须只有一个 —— 多个 goroutine 交付会乱序,上层会报 apply out of order。
+*/
+func (rf *Raft) applier() {
+	for {
+		// 等有新的提交
+		<-rf.applySignal
+
+		// 一个信号可能对应好几条提交,一次交付完
+		for {
+			rf.mu.Lock()
+			if rf.lastApplied >= rf.commitIndex {
+				rf.mu.Unlock()
+				break
+			}
+			rf.lastApplied++
+			index := rf.lastApplied
+			msg := raftapi.ApplyMsg{
+				CommandValid: true,
+				Command:      rf.log[index].Command,
+				CommandIndex: index,
+			}
+			rf.mu.Unlock()
+
+			// 必须在锁外送:applyCh 是无缓冲 channel
+			rf.applyCh <- msg
+		}
+	}
+}
+
 // tick检测到心跳超时:开始选举,向所有节点发送请求投票
 func (rf *Raft) startElection(term int) {
 	args := &RequestVoteArgs{
 		Term:         term,
 		CandidateId:  rf.me,
-		LastLogIndex: 0,
-		LastLogTerm:  0,
+		LastLogIndex: rf.lastLogIndex(),
+		LastLogTerm:  rf.lastLogTerm(),
 	}
 	for server := range rf.peers {
 		if server == rf.me {
@@ -427,7 +538,7 @@ func (rf *Raft) sendAppendEntries(peer int, term int, args *AppendEntriesArgs) {
 		if reply.LastIndex+1 > rf.nextIndex[peer] {
 			rf.nextIndex[peer] = reply.LastIndex + 1
 		}
-		// TODO: 这里调 advanceCommitIndex() —— 下一刀补
+		rf.advanceCommitIndex()
 	} else {
 		// 失败了,退回去,立刻重试
 		rf.backoffNextIndex(peer, reply)
@@ -473,12 +584,6 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 注意:这里只负责"写进本地日志",还不算提交。
 能不能算数要等多数派复制成功,那是 advanceCommitIndex 的事。
 */
-/*
-客户端请求把一条命令写进日志。
-返回:这条命令的索引、当前任期、自己是否还是 Leader。
-注意:这里只负责"写进本地日志",还不算提交。
-能不能算数要等多数派复制成功,那是 advanceCommitIndex 的事。
-*/
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -495,6 +600,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	// 更新自己的复制进度:Leader 的日志就是最全的
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
+	rf.advanceCommitIndex() // 顺便看一眼能不能提交(3 副本时不会推进,自己不算多数派)
 
 	// 唤醒所有 replicator,让它们去复制这条新日志
 	rf.wakeReplicators()
@@ -591,6 +697,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.peers = peers
 	rf.persister = persister
 	rf.me = me
+	rf.applyCh = applyCh
 
 	// 1. 初始化状态
 	rf.role = Follower
@@ -604,11 +711,14 @@ func Make(peers []*labrpc.ClientEnd, me int,
 		rf.replSignal[i] = make(chan struct{}, 1) // 容量 1:多余的信号会被合并
 	}
 
+	rf.applySignal = make(chan struct{}, 1) // 容量 1:多余的信号会被合并
+	rf.lastApplied = 0
 	// 2. 磁盘恢复(3c)
 	rf.readPersist(persister.ReadRaftState())
 
 	// 3. 启动后台goroutine
 	go rf.ticker()
+	go rf.applier()
 
 	return rf
 }
