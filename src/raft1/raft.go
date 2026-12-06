@@ -32,6 +32,12 @@ const (
 	electionTimeoutMax = 600 * time.Millisecond
 )
 
+// 一条日志的条目
+type LogEntry struct {
+	Term    int         //受到命令是哪一个term
+	Command interface{} //要执行的命令
+}
+
 // 节点的状态
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
@@ -44,6 +50,12 @@ type Raft struct {
 	role             int
 	electionDeadline time.Time
 	votes            map[int]bool //记录每一个节点的投票情况
+
+	log         []LogEntry //日志,0是哨兵不存,从1开始
+	nextIndex   []int      //下一次要从哪里开始给这个副本发送
+	matchIndex  []int
+	replSignal  []chan struct{} //每一个副本一个信号channel,唤醒replicator
+	commitIndex int
 }
 
 /*
@@ -57,11 +69,24 @@ func (rf *Raft) GetState() (int, bool) {
 }
 
 /*
+获取当前最后一条日志的下标
+*/
+func (rf *Raft) lastLogIndex() int {
+	return len(rf.log) - 1
+}
+
+/*
 引入三个角色转换函数,角色变化就在这里
 */
 func (rf *Raft) becomeFollower(term int) {
 	rf.currentTerm = term
 	rf.votedFor = -1
+	rf.role = Follower
+	rf.resetElectionDeadline()
+}
+
+// 对于同期的身份转变,不要修改投票次数
+func (rf *Raft) becomeFollowerSameTerm() {
 	rf.role = Follower
 	rf.resetElectionDeadline()
 }
@@ -75,7 +100,26 @@ func (rf *Raft) becomeCandidate() {
 }
 func (rf *Raft) becomeLeader() {
 	rf.role = Leader
-	go rf.heartbeatLoop()
+
+	// Leader 的复制进度:
+	//   nextIndex  = 我的日志长度+1,乐观条件下,默认所有节点都跟上了所有内容
+	//   matchIndex = 0(还没确认任何东西)
+	last := rf.lastLogIndex()
+	for peer := range rf.peers {
+		rf.nextIndex[peer] = last + 1
+		rf.matchIndex[peer] = 0
+	}
+	rf.matchIndex[rf.me] = last
+
+	// 开始同步
+	term := rf.currentTerm
+	for peer := range rf.peers {
+		if peer == rf.me {
+			continue
+		}
+		go rf.replicator(peer, term)
+	}
+
 	DPrintf("me=%d become LEADER, term=%d", rf.me, rf.currentTerm)
 }
 
@@ -158,14 +202,21 @@ type RequestVoteReply struct {
 // 心跳 部分
 // Leader给其他节点的心跳,或者是日志
 type AppendEntriesArgs struct {
-	Term     int
-	LeaderId int
+	Term         int
+	LeaderId     int
+	PrevLogIndex int        // follower需要有的日志索引
+	PrevLogTerm  int        // 这个索引的term要一致
+	Entries      []LogEntry // 我们要同步的日志
+	LeaderCommit int        // learder已经提交到那里了?为了同步自己的commit
 }
 
 // Leader收到的回复
 type AppendEntriesReply struct {
-	Term    int  //o接收方term
-	Success bool //是否接收
+	Term          int  // 接收方term
+	Success       bool // 前驱加合并有没有成功
+	LastIndex     int  // 成功同步的到的索引
+	ConflictIndex int  // 没有成功同步,应该从哪里重新开始
+	ConflictTerm  int  // 我从这里是这个term
 }
 
 // 收到投票请求的节点进行投票
@@ -203,11 +254,69 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
 	} else if rf.role == Candidate {
-		rf.becomeFollower(rf.currentTerm)
+		rf.becomeFollowerSameTerm()
 	}
 
 	rf.resetElectionDeadline()
+
+	//同步日志
+	if !rf.maybeAppend(args.PrevLogIndex, args.PrevLogTerm, args.Entries) {
+		reply.Success = false
+		rf.fillConflictInfo(args.PrevLogIndex, reply)
+		return
+	}
 	reply.Success = true
+	reply.LastIndex = args.PrevLogIndex + len(args.Entries)
+
+	//更新副本的同步索引,之提交副本同步的部分
+	if args.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = min(args.LeaderCommit, reply.LastIndex)
+	}
+}
+
+/*
+这个是副本的日志同步函数
+*/
+func (rf *Raft) maybeAppend(prevIndex int, prevTerm int, entries []LogEntry) bool {
+	//前驱检查
+	if prevIndex > rf.lastLogIndex() {
+		return false
+	}
+	if prevTerm != rf.log[prevIndex].Term {
+		return false
+	}
+	//开始遍历每一个需要增加的日志
+	for i, e := range entries {
+		idx := prevIndex + 1 + i
+		//说明这个副本有这个日志
+		if idx <= rf.lastLogIndex() {
+			if rf.log[idx].Term == e.Term {
+				continue //日志相同:之前添加过,那么就不用再次添加了
+			}
+			rf.log = rf.log[:idx]
+		}
+		//追加这个日志
+		rf.log = append(rf.log, e)
+	}
+	return true
+}
+
+/*
+如果出现前驱检查错误的话,向leader返回冲突信息
+*/
+func (rf *Raft) fillConflictInfo(prevIndex int, reply *AppendEntriesReply) {
+	if prevIndex > rf.lastLogIndex() {
+		reply.ConflictIndex = rf.lastLogIndex() + 1
+		reply.ConflictTerm = 0 //根据这个区别两种情况
+		return
+	}
+	reply.ConflictTerm = rf.log[prevIndex].Term
+	first := prevIndex
+	//找到前一个term
+	for first > 1 && rf.log[first-1].Term == reply.ConflictTerm {
+		first--
+	}
+	reply.ConflictIndex = first
 }
 
 // tick检测到心跳超时:开始选举,向所有节点发送请求投票
@@ -251,36 +360,78 @@ func (rf *Raft) startElection(term int) {
 	}
 }
 
-// 向所有节点发送心跳
-func (rf *Raft) heartbeatLoop() {
+/*
+发送心跳和日志
+*/
+func (rf *Raft) replicator(peer int, term int) {
 	for {
+		// ① 等信号(有新日志/要重试) 或者 心跳超时
+		select {
+		case <-rf.replSignal[peer]:
+		case <-time.After(heartbeatInterval):
+		}
+
+		// ② 还能继续当 Leader 吗
 		rf.mu.Lock()
-		if rf.role != Leader {
+		if rf.role != Leader || rf.currentTerm != term {
 			rf.mu.Unlock()
 			return
 		}
-		term := rf.currentTerm
+
+		// ③ 构造 args
+		next := rf.nextIndex[peer]
+		args := &AppendEntriesArgs{
+			Term:         term,
+			LeaderId:     rf.me,
+			PrevLogIndex: next - 1,
+			PrevLogTerm:  rf.log[next-1].Term,
+			Entries:      append([]LogEntry(nil), rf.log[next:]...),
+			LeaderCommit: rf.commitIndex,
+		}
 		rf.mu.Unlock()
 
-		for server := range rf.peers {
-			if server == rf.me {
-				continue
-			}
-			go func(server int) {
-				args := &AppendEntriesArgs{Term: term, LeaderId: rf.me}
-				reply := &AppendEntriesReply{}
-				if !rf.peers[server].Call("Raft.AppendEntries", args, reply) {
-					return
-				}
-				rf.mu.Lock()
-				defer rf.mu.Unlock()
-				if reply.Term > rf.currentTerm {
-					rf.becomeFollower(reply.Term)
-				}
-			}(server)
-		}
-		time.Sleep(heartbeatInterval)
+		// ④ 发 RPC。派出去,不阻塞自己 ——
+		//    断连的 peer,Call() 会卡 0~7 秒,不能把循环卡住。
+		go rf.sendAppendEntries(peer, term, args)
+	}
+}
 
+/*
+把 AppendEntries 的回包处理掉。
+单独一个 goroutine,因为 Call() 可能卡 0~7 秒。
+*/
+func (rf *Raft) sendAppendEntries(peer int, term int, args *AppendEntriesArgs) {
+	reply := &AppendEntriesReply{}
+	if !rf.peers[peer].Call("Raft.AppendEntries", args, reply) {
+		return // RPC 失败(超时/断连)。下一次信号或心跳会重试。
+	}
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	// 对方任期更高 → 我退位
+	if reply.Term > rf.currentTerm {
+		rf.becomeFollower(reply.Term)
+		return
+	}
+	// 过期回包(我已经不是这个任期的 Leader 了)→ 丢掉
+	if rf.role != Leader || rf.currentTerm != term {
+		return
+	}
+
+	if reply.Success {
+		// 只前进不后退(可能有多个 RPC 同时在飞,回包乱序到达)
+		if reply.LastIndex > rf.matchIndex[peer] {
+			rf.matchIndex[peer] = reply.LastIndex
+		}
+		if reply.LastIndex+1 > rf.nextIndex[peer] {
+			rf.nextIndex[peer] = reply.LastIndex + 1
+		}
+		// TODO: 这里调 advanceCommitIndex() —— 下一刀补
+	} else {
+		// 失败了,退回去,立刻重试
+		rf.backoffNextIndex(peer, reply)
+		rf.wakeReplicator(peer)
 	}
 }
 
@@ -316,24 +467,92 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 	return ok
 }
 
-// the service using Raft (e.g. a k/v server) wants to start
-// agreement on the next command to be appended to Raft's log. if this
-// server isn't the leader, returns false. otherwise start the
-// agreement and return immediately. there is no guarantee that this
-// command will ever be committed to the Raft log, since the leader
-// may fail or lose an election.
-//
-// the first return value is the index that the command will appear at
-// if it's ever committed. the second return value is the current
-// term. the third return value is true if this server believes it is
-// the leader.//在当前term,我是不是leader,如果不是返回false,如果是,命令追加到i日志,立即返回,后台复制
+/*
+客户端请求把一条命令写进日志。
+返回:这条命令的索引、当前任期、自己是否还是 Leader。
+注意:这里只负责"写进本地日志",还不算提交。
+能不能算数要等多数派复制成功,那是 advanceCommitIndex 的事。
+*/
+/*
+客户端请求把一条命令写进日志。
+返回:这条命令的索引、当前任期、自己是否还是 Leader。
+注意:这里只负责"写进本地日志",还不算提交。
+能不能算数要等多数派复制成功,那是 advanceCommitIndex 的事。
+*/
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
-	// Your code here (3B).
-	return index, term, isLeader
+	// 只有 Leader 能分配索引,其它角色一律拒绝。
+	if rf.role != Leader {
+		return -1, rf.currentTerm, false
+	}
+
+	// 追加日志。Term 记成当前任期 —— 后面 Figure 8 的提交规则要靠它。
+	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Command: command})
+	index := rf.lastLogIndex()
+
+	// 更新自己的复制进度:Leader 的日志就是最全的
+	rf.matchIndex[rf.me] = index
+	rf.nextIndex[rf.me] = index + 1
+
+	// 唤醒所有 replicator,让它们去复制这条新日志
+	rf.wakeReplicators()
+
+	return index, rf.currentTerm, true
+}
+
+/*
+为了给所有副本同步状态,唤醒所有replicator
+*/
+func (rf *Raft) wakeReplicators() {
+	for peer := range rf.replSignal {
+		if peer == rf.me {
+			continue
+		}
+		rf.wakeReplicator(peer)
+	}
+}
+func (rf *Raft) wakeReplicator(peer int) {
+	select {
+	case rf.replSignal[peer] <- struct{}{}:
+	default: // 已经有待处理的信号了,不用再发
+	}
+}
+
+/*
+找出日志里最后一个 term == t 的索引。
+找不到返回 false。
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) lastIndexOfTerm(t int) (int, bool) {
+	for i := rf.lastLogIndex(); i > 0; i-- {
+		if rf.log[i].Term == t {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+/*
+同步失败了,把 nextIndex 往回退
+用 follower 给的冲突信息一步退到位,而不是一格一格退。
+调用者必须持有 rf.mu。
+*/
+func (rf *Raft) backoffNextIndex(peer int, reply *AppendEntriesReply) {
+	next := reply.ConflictIndex
+	if reply.ConflictTerm != 0 {
+		// 我的日志里也有这一段 term → 跳过整段
+		if last, ok := rf.lastIndexOfTerm(reply.ConflictTerm); ok {
+			next = last + 1
+		}
+	}
+	if next < 1 {
+		next = 1
+	}
+	if next < rf.nextIndex[peer] {
+		rf.nextIndex[peer] = next // 只后退,不前进
+	}
 }
 
 /*
@@ -376,6 +595,14 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	// 1. 初始化状态
 	rf.role = Follower
 	rf.resetElectionDeadline()
+
+	rf.log = make([]LogEntry, 1) // log[0] 是哨兵,真正的第一条命令在 index 1
+	rf.nextIndex = make([]int, len(peers))
+	rf.matchIndex = make([]int, len(peers))
+	rf.replSignal = make([]chan struct{}, len(peers))
+	for i := range rf.replSignal {
+		rf.replSignal[i] = make(chan struct{}, 1) // 容量 1:多余的信号会被合并
+	}
 
 	// 2. 磁盘恢复(3c)
 	rf.readPersist(persister.ReadRaftState())
