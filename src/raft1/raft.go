@@ -8,13 +8,13 @@ package raft
 // raft interface.
 
 import (
-	//	"bytes"
+	"bytes"
 
 	"math/rand"
 	"sync"
 	"time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob"
 
 	"6.5840/labrpc"
 	"6.5840/raftapi"
@@ -42,7 +42,7 @@ type LogEntry struct {
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
 	peers     []*labrpc.ClientEnd // 节点数组,下标就是编号,就是给i号节点发消息的通道,包含自己
-	persister *tester.Persister   // 持久化存储
+	persister *tester.Persister   // 持久化存储:3c
 	me        int                 // 自己是几号
 
 	currentTerm      int
@@ -96,6 +96,8 @@ func (rf *Raft) becomeFollower(term int) {
 	rf.votedFor = -1
 	rf.role = Follower
 	rf.resetElectionDeadline()
+	//3c:持久化
+	rf.persist()
 }
 
 // 对于同期的身份转变,不要修改投票次数
@@ -106,6 +108,9 @@ func (rf *Raft) becomeFollowerSameTerm() {
 func (rf *Raft) becomeCandidate() {
 	rf.currentTerm++
 	rf.votedFor = rf.me
+	//3c:罗盘保存
+	rf.persist()
+
 	rf.role = Candidate
 	rf.votes = map[int]bool{rf.me: true}
 	rf.resetElectionDeadline()
@@ -143,42 +148,41 @@ func (rf *Raft) resetElectionDeadline() {
 	rf.electionDeadline = time.Now().Add(timeout)
 }
 
-// save Raft's persistent state to stable storage,
-// where it can later be retrieved after a crash and restart.
-// see paper's Figure 2 for a description of what should be persistent.
-// before you've implemented snapshots, you should pass nil as the
-// second argument to persister.Save().
-// after you've implemented snapshots, pass the current snapshot
-// (or nil if there's not yet a snapshot).
+// 编码
 func (rf *Raft) persist() {
-	// Your code here (3C).
-	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.log)
+
+	rf.persister.Save(w.Bytes(), nil) //编码之后给persister保存
 }
 
-// restore previously persisted state.
+// 解码
 func (rf *Raft) readPersist(data []byte) {
 	if data == nil || len(data) < 1 { // bootstrap without any state?
 		return
 	}
-	// Your code here (3C).
-	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var currentTerm int
+	var votedFor int
+	var log []LogEntry
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&log) != nil {
+		return // 解码失败,一个字段都不写
+	}
+	if len(log) < 1 {
+		return // 没有哨兵,状态不可用
+	}
+
+	//写入
+	rf.currentTerm = currentTerm
+	rf.votedFor = votedFor
+	rf.log = log
 }
 
 // how many bytes in Raft's persisted log?
@@ -234,13 +238,6 @@ type AppendEntriesReply struct {
 
 // 收到投票请求的节点进行投票
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	if args.Term < rf.currentTerm {
-		reply.VoteGranted = false
-		reply.Term = rf.currentTerm
-		return
-	}
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
 	}
@@ -249,13 +246,22 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	upToDate := args.LastLogTerm > rf.lastLogTerm() ||
 		(args.LastLogTerm == rf.lastLogTerm() && args.LastLogIndex >= rf.lastLogIndex())
 
+	grant := false
 	if upToDate && (rf.votedFor == -1 || rf.votedFor == args.CandidateId) {
 		rf.votedFor = args.CandidateId
 		rf.resetElectionDeadline()
+		grant = true
+	}
+	if grant {
+		rf.persist()
+	}
+
+	if grant {
 		reply.VoteGranted = true
 	} else {
 		reply.VoteGranted = false
 	}
+
 	reply.Term = rf.currentTerm
 }
 
@@ -301,6 +307,7 @@ func (rf *Raft) maybeAppend(prevIndex int, prevTerm int, entries []LogEntry) boo
 	if prevTerm != rf.log[prevIndex].Term {
 		return false
 	}
+	changed := false
 	//开始遍历每一个需要增加的日志
 	for i, e := range entries {
 		idx := prevIndex + 1 + i
@@ -310,9 +317,14 @@ func (rf *Raft) maybeAppend(prevIndex int, prevTerm int, entries []LogEntry) boo
 				continue //日志相同:之前添加过,那么就不用再次添加了
 			}
 			rf.log = rf.log[:idx]
+			changed = true
 		}
 		//追加这个日志
 		rf.log = append(rf.log, e)
+		changed = true
+	}
+	if changed {
+		rf.persist()
 	}
 	return true
 }
@@ -432,12 +444,14 @@ func (rf *Raft) applier() {
 
 // tick检测到心跳超时:开始选举,向所有节点发送请求投票
 func (rf *Raft) startElection(term int) {
+	rf.mu.Lock()
 	args := &RequestVoteArgs{
 		Term:         term,
 		CandidateId:  rf.me,
 		LastLogIndex: rf.lastLogIndex(),
 		LastLogTerm:  rf.lastLogTerm(),
 	}
+	rf.mu.Unlock()
 	for server := range rf.peers {
 		if server == rf.me {
 			continue
@@ -597,6 +611,9 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Command: command})
 	index := rf.lastLogIndex()
 
+	// 先持久化,然后再同步
+	rf.persist()
+
 	// 更新自己的复制进度:Leader 的日志就是最全的
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
@@ -701,6 +718,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// 1. 初始化状态
 	rf.role = Follower
+	rf.votedFor = -1 //恢复默认状态,没有投过票
 	rf.resetElectionDeadline()
 
 	rf.log = make([]LogEntry, 1) // log[0] 是哨兵,真正的第一条命令在 index 1
