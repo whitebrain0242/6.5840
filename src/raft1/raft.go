@@ -58,8 +58,11 @@ type Raft struct {
 	applySignal chan struct{}
 	commitIndex int
 
-	lastApplied int                   // 已经交给状态机到哪了
-	applyCh     chan raftapi.ApplyMsg // 交给上层状态机的通道
+	lastApplied       int                   // 已经交给状态机到哪了
+	applyCh           chan raftapi.ApplyMsg // 交给上层状态机的通道
+	lastIncludedIndex int                   // 状态机最后保存的索引
+	lastIncludedTerm  int                   // 最后保存快照的term
+	snapshot          []byte
 }
 
 /*
@@ -76,7 +79,7 @@ func (rf *Raft) GetState() (int, bool) {
 获取当前最后一条日志的下标
 */
 func (rf *Raft) lastLogIndex() int {
-	return len(rf.log) - 1
+	return rf.lastIncludedIndex + len(rf.log) - 1
 }
 
 /*
@@ -85,7 +88,7 @@ func (rf *Raft) lastLogIndex() int {
 调用者必须持有 rf.mu。
 */
 func (rf *Raft) lastLogTerm() int {
-	return rf.log[rf.lastLogIndex()].Term
+	return rf.log[len(rf.log)-1].Term
 }
 
 /*
@@ -155,8 +158,11 @@ func (rf *Raft) persist() {
 	e.Encode(rf.currentTerm)
 	e.Encode(rf.votedFor)
 	e.Encode(rf.log)
-
-	rf.persister.Save(w.Bytes(), nil) //编码之后给persister保存
+	// 关于快照的边界信息也要存储,要知道快照到哪里了?
+	e.Encode(rf.lastIncludedIndex)
+	e.Encode(rf.lastIncludedTerm)
+	// 第二个参数是快照,nil会把之前的快照清空,所以每一次persist会把上一次的带上
+	rf.persister.Save(w.Bytes(), rf.snapshot) // 原子性的把两个都写进去,save是覆盖
 }
 
 // 解码
@@ -170,9 +176,14 @@ func (rf *Raft) readPersist(data []byte) {
 	var currentTerm int
 	var votedFor int
 	var log []LogEntry
+	// 快照的边界信息
+	var lastIncludedIndex int
+	var lastIncludedTerm int
 	if d.Decode(&currentTerm) != nil ||
 		d.Decode(&votedFor) != nil ||
-		d.Decode(&log) != nil {
+		d.Decode(&log) != nil ||
+		d.Decode(&lastIncludedIndex) != nil ||
+		d.Decode(&lastIncludedTerm) != nil {
 		return // 解码失败,一个字段都不写
 	}
 	if len(log) < 1 {
@@ -183,6 +194,13 @@ func (rf *Raft) readPersist(data []byte) {
 	rf.currentTerm = currentTerm
 	rf.votedFor = votedFor
 	rf.log = log
+
+	rf.lastIncludedIndex = lastIncludedIndex
+	rf.lastIncludedTerm = lastIncludedTerm
+	rf.snapshot = rf.persister.ReadSnapshot()
+
+	rf.commitIndex = rf.lastIncludedIndex
+	rf.lastApplied = rf.lastIncludedIndex
 }
 
 // how many bytes in Raft's persisted log?
@@ -192,13 +210,36 @@ func (rf *Raft) PersistBytes() int {
 	return rf.persister.RaftStateSize()
 }
 
-// the service says it has created a snapshot that has
-// all info up to and including index. this means the
-// service no longer needs the log through (and including)
-// that index. Raft should now trim its log as much as possible.
+/*
+这个函数是当server说明需要快照的时候,将日志截断,保存成快照+[尾部日志]的形式
+*/
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
-	// Your code here (3D).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// 三个判断
+	if index > rf.lastApplied { // 要覆盖的大于状态机实际有的,导致空命令
+		return
+	}
+	if index <= rf.lastIncludedIndex {
+		return
+	}
+	if index > rf.lastLogIndex() {
+		return
+	}
+	// 作为哨兵节点需要在同步的时候进行判定
+	pos := index - rf.lastIncludedIndex
+	rf.lastIncludedTerm = rf.log[pos].Term
 
+	//裁剪
+	newLog := make([]LogEntry, 0, len(rf.log)-pos)
+	newLog = append(newLog, LogEntry{Term: rf.lastIncludedTerm, Command: nil})
+	newLog = append(newLog, rf.log[pos+1:]...)
+	rf.log = newLog
+
+	rf.lastIncludedIndex = index
+	rf.snapshot = snapshot
+
+	rf.persist()
 }
 
 // 投票选举
@@ -238,6 +279,15 @@ type AppendEntriesReply struct {
 
 // 收到投票请求的节点进行投票
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	//对方任期比我小 → 直接拒,并告诉它我的任期更高,让它退回去
+	if args.Term < rf.currentTerm {
+		reply.VoteGranted = false
+		reply.Term = rf.currentTerm
+		return
+	}
+
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
 	}
@@ -304,7 +354,11 @@ func (rf *Raft) maybeAppend(prevIndex int, prevTerm int, entries []LogEntry) boo
 	if prevIndex > rf.lastLogIndex() {
 		return false
 	}
-	if prevTerm != rf.log[prevIndex].Term {
+	//3d:前驱落在快照里 → 我们没有那段日志,只能让 leader 发快照
+	if prevIndex < rf.lastIncludedIndex {
+		return false
+	}
+	if prevTerm != rf.log[prevIndex-rf.lastIncludedIndex].Term {
 		return false
 	}
 	changed := false
@@ -313,10 +367,10 @@ func (rf *Raft) maybeAppend(prevIndex int, prevTerm int, entries []LogEntry) boo
 		idx := prevIndex + 1 + i
 		//说明这个副本有这个日志
 		if idx <= rf.lastLogIndex() {
-			if rf.log[idx].Term == e.Term {
+			if rf.log[idx-rf.lastIncludedIndex].Term == e.Term {
 				continue //日志相同:之前添加过,那么就不用再次添加了
 			}
-			rf.log = rf.log[:idx]
+			rf.log = rf.log[:idx-rf.lastIncludedIndex]
 			changed = true
 		}
 		//追加这个日志
@@ -338,10 +392,17 @@ func (rf *Raft) fillConflictInfo(prevIndex int, reply *AppendEntriesReply) {
 		reply.ConflictTerm = 0 //根据这个区别两种情况
 		return
 	}
-	reply.ConflictTerm = rf.log[prevIndex].Term
+	//3d:prevIndex 落在快照里 → 冲突信息从快照边界开始报
+	if prevIndex < rf.lastIncludedIndex {
+		reply.ConflictIndex = rf.lastIncludedIndex
+		reply.ConflictTerm = rf.lastIncludedTerm
+		return
+	}
+	reply.ConflictTerm = rf.log[prevIndex-rf.lastIncludedIndex].Term
 	first := prevIndex
 	//找到前一个term
-	for first > 1 && rf.log[first-1].Term == reply.ConflictTerm {
+	//3d:不能退到快照之前,那儿已经没有日志了
+	for first > rf.lastIncludedIndex+1 && rf.log[first-1-rf.lastIncludedIndex].Term == reply.ConflictTerm {
 		first--
 	}
 	reply.ConflictIndex = first
@@ -400,7 +461,7 @@ func (rf *Raft) setCommitIndex(n int) {
 */
 func (rf *Raft) advanceCommitIndex() {
 	for n := rf.lastLogIndex(); n > rf.commitIndex; n-- {
-		if rf.log[n].Term != rf.currentTerm {
+		if rf.log[n-rf.lastIncludedIndex].Term != rf.currentTerm {
 			continue // 这条是老任期的,不能靠它提交
 		}
 		if !rf.hasMajority(n) {
@@ -431,7 +492,7 @@ func (rf *Raft) applier() {
 			index := rf.lastApplied
 			msg := raftapi.ApplyMsg{
 				CommandValid: true,
-				Command:      rf.log[index].Command,
+				Command:      rf.log[index-rf.lastIncludedIndex].Command,
 				CommandIndex: index,
 			}
 			rf.mu.Unlock()
@@ -509,8 +570,8 @@ func (rf *Raft) replicator(peer int, term int) {
 			Term:         term,
 			LeaderId:     rf.me,
 			PrevLogIndex: next - 1,
-			PrevLogTerm:  rf.log[next-1].Term,
-			Entries:      append([]LogEntry(nil), rf.log[next:]...),
+			PrevLogTerm:  rf.log[next-1-rf.lastIncludedIndex].Term,
+			Entries:      append([]LogEntry(nil), rf.log[next-rf.lastIncludedIndex:]...),
 			LeaderCommit: rf.commitIndex,
 		}
 		rf.mu.Unlock()
@@ -649,8 +710,9 @@ func (rf *Raft) wakeReplicator(peer int) {
 调用者必须持有 rf.mu。
 */
 func (rf *Raft) lastIndexOfTerm(t int) (int, bool) {
-	for i := rf.lastLogIndex(); i > 0; i-- {
-		if rf.log[i].Term == t {
+	//3d:下界是快照边界,不能扫到快照之前去
+	for i := rf.lastLogIndex(); i > rf.lastIncludedIndex; i-- {
+		if rf.log[i-rf.lastIncludedIndex].Term == t {
 			return i, true
 		}
 	}
@@ -722,6 +784,11 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.resetElectionDeadline()
 
 	rf.log = make([]LogEntry, 1) // log[0] 是哨兵,真正的第一条命令在 index 1
+	//快照
+	rf.lastIncludedIndex = 0
+	rf.lastIncludedTerm = 0
+	rf.snapshot = nil
+
 	rf.nextIndex = make([]int, len(peers))
 	rf.matchIndex = make([]int, len(peers))
 	rf.replSignal = make([]chan struct{}, len(peers))
@@ -729,7 +796,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 		rf.replSignal[i] = make(chan struct{}, 1) // 容量 1:多余的信号会被合并
 	}
 
-	rf.applySignal = make(chan struct{}, 1) // 容量 1:多余的信号会被合并
+	rf.applySignal = make(chan struct{}, 1)
 	rf.lastApplied = 0
 	// 2. 磁盘恢复(3c)
 	rf.readPersist(persister.ReadRaftState())
