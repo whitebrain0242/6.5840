@@ -60,9 +60,11 @@ type Raft struct {
 
 	lastApplied       int                   // 已经交给状态机到哪了
 	applyCh           chan raftapi.ApplyMsg // 交给上层状态机的通道
-	lastIncludedIndex int                   // 状态机最后保存的索引
+	lastIncludedIndex int                   // 快照的最后一个索引,如果follower有比这个更小的就要发送快照
 	lastIncludedTerm  int                   // 最后保存快照的term
 	snapshot          []byte
+
+	snapSignal chan struct{} // 状态机收一个快照
 }
 
 /*
@@ -277,6 +279,22 @@ type AppendEntriesReply struct {
 	ConflictTerm  int  // 我从这里是这个term
 }
 
+/*
+3d:这部分是用来当follower跟不上需要快照的时候,leader发给follower的快照
+下一个是当follower受到快照之后,把自己的进度跟上之后,然后给follower的回包
+*/
+type InstallSnapshotArgs struct {
+	Term              int
+	LeaderId          int
+	LastIncludedIndex int    //快照覆盖到的最后一个索引--在和follower同步的时候是需要使用这个进行对比看pre是否一样的
+	LastIncludedTerm  int    //那一项的 term(拿来当哨兵)
+	Snapshot          []byte //快照内容(上层状态机的序列化结果)
+}
+type InstallSnapshotReply struct {
+	Term    int
+	Success bool //这个快照我已经处理了(装了,或者我本来就不需要)
+}
+
 // 收到投票请求的节点进行投票
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
@@ -344,6 +362,62 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 
 	//更新副本的同步索引,之提交副本同步的部分
 	rf.setCommitIndex(min(args.LeaderCommit, reply.LastIndex))
+}
+
+/*
+将follower发来的快照进行处理保存
+*/
+func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	reply.Term = rf.currentTerm
+	reply.Success = false
+
+	//对方任期比我小 → 这是过期 leader 发的快照,拒
+	if args.Term < rf.currentTerm {
+		return
+	}
+	//对方任期比我大 → 退位(becomeFollower 内部已经 persist)
+	if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
+	} else if rf.role == Candidate {
+		rf.becomeFollowerSameTerm()
+	}
+
+	rf.resetElectionDeadline()
+	reply.Term = rf.currentTerm
+	// 我已经有这部分的快照
+	if args.LastIncludedIndex <= rf.lastIncludedIndex {
+		reply.Success = true
+		return
+	}
+	// 安装快照
+	pos := args.LastIncludedIndex - rf.lastIncludedIndex //走到这里必然 >= 1
+	// 我可能落后很多,pos 会超过我的日志长度 → 尾巴长度要夹一下,不能是负数
+	tail := 0
+	if pos+1 < len(rf.log) {
+		tail = len(rf.log) - (pos + 1)
+	}
+	newLog := make([]LogEntry, 0, 1+tail)
+	newLog = append(newLog, LogEntry{Term: args.LastIncludedTerm, Command: nil}) //新哨兵
+	if tail > 0 {
+		newLog = append(newLog, rf.log[pos+1:]...) //快照之后的那部分留着,以后可能被 leader 覆盖
+	}
+	rf.log = newLog
+	rf.lastIncludedIndex = args.LastIncludedIndex
+	rf.lastIncludedTerm = args.LastIncludedTerm
+	rf.snapshot = args.Snapshot
+
+	rf.setCommitIndex(args.LastIncludedIndex)
+	rf.persist()
+	// 通知状态机---
+	select {
+	case rf.snapSignal <- struct{}{}:
+	default:
+	}
+
+	reply.Success = true
 }
 
 /*
@@ -478,27 +552,40 @@ func (rf *Raft) advanceCommitIndex() {
 */
 func (rf *Raft) applier() {
 	for {
-		// 等有新的提交
-		<-rf.applySignal
+		rf.mu.Lock()
 
-		// 一个信号可能对应好几条提交,一次交付完
-		for {
-			rf.mu.Lock()
-			if rf.lastApplied >= rf.commitIndex {
-				rf.mu.Unlock()
-				break
+		// 检查两个条件:1. 有没有快照大于已经执行的部分,构建信息,要更新到快照部分
+		if rf.lastIncludedIndex > rf.lastApplied && len(rf.snapshot) > 0 {
+			msg := raftapi.ApplyMsg{
+				SnapshotValid: true,
+				Snapshot:      rf.snapshot,
+				SnapshotIndex: rf.lastIncludedIndex,
+				SnapshotTerm:  rf.lastIncludedTerm,
 			}
-			rf.lastApplied++
-			index := rf.lastApplied
+			rf.lastApplied = rf.lastIncludedIndex
+			rf.mu.Unlock()
+			rf.applyCh <- msg
+			continue
+		}
+		//2. 有没有命令大于状态机还没有执行?
+		if rf.lastApplied < rf.commitIndex {
+			index := rf.lastApplied + 1
 			msg := raftapi.ApplyMsg{
 				CommandValid: true,
 				Command:      rf.log[index-rf.lastIncludedIndex].Command,
 				CommandIndex: index,
 			}
+			rf.lastApplied = index
 			rf.mu.Unlock()
-
-			// 必须在锁外送:applyCh 是无缓冲 channel
 			rf.applyCh <- msg
+			continue
+		}
+		rf.mu.Unlock()
+
+		//之后就是等待信号到来
+		select {
+		case <-rf.snapSignal:
+		case <-rf.applySignal:
 		}
 	}
 }
@@ -547,7 +634,7 @@ func (rf *Raft) startElection(term int) {
 }
 
 /*
-发送心跳和日志
+这个是每一个节点都有的goroutine,用来发送日志和心跳
 */
 func (rf *Raft) replicator(peer int, term int) {
 	for {
@@ -566,6 +653,12 @@ func (rf *Raft) replicator(peer int, term int) {
 
 		// ③ 构造 args
 		next := rf.nextIndex[peer]
+		// 3d增加判断是否需要发送快照
+		if next <= rf.lastIncludedIndex {
+			rf.mu.Unlock()
+			go rf.sendSnapshot(peer, term)
+			continue
+		}
 		args := &AppendEntriesArgs{
 			Term:         term,
 			LeaderId:     rf.me,
@@ -618,6 +711,53 @@ func (rf *Raft) sendAppendEntries(peer int, term int, args *AppendEntriesArgs) {
 		// 失败了,退回去,立刻重试
 		rf.backoffNextIndex(peer, reply)
 		rf.wakeReplicator(peer)
+	}
+}
+
+/*
+打包快照,使用RPC发给follower
+*/
+func (rf *Raft) sendSnapshot(peer int, term int) {
+	// 首先打包快照
+	rf.mu.Lock()
+	args := &InstallSnapshotArgs{
+		Term:              term,
+		LeaderId:          rf.me,
+		LastIncludedIndex: rf.lastIncludedIndex,
+		LastIncludedTerm:  rf.lastIncludedTerm,
+		Snapshot:          rf.snapshot,
+	}
+	rf.mu.Unlock() // 然后一定要解锁,发送RPC
+
+	reply := &InstallSnapshotReply{}
+	if !rf.peers[peer].Call("Raft.InstallSnapshot", args, reply) {
+		return // RPC 失败(超时/断连)。下一轮心跳会重试。
+	}
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	//上锁对回包进行处理
+	// 对方任期更高 → 我退位
+	if reply.Term > rf.currentTerm {
+		rf.becomeFollower(reply.Term)
+		return
+	}
+	// 过期回包(我已经不是这个任期的 Leader 了)→ 丢掉
+	if rf.role != Leader || rf.currentTerm != term {
+		return
+	}
+
+	if reply.Success {
+		// 只前进不后退(和 sendAppendEntries 同一个规矩)
+		if args.LastIncludedIndex > rf.matchIndex[peer] {
+			rf.matchIndex[peer] = args.LastIncludedIndex
+		}
+		if args.LastIncludedIndex+1 > rf.nextIndex[peer] {
+			rf.nextIndex[peer] = args.LastIncludedIndex + 1
+		}
+		// 快照覆盖的那段现在也算匹配上了 → 看看能不能提交
+		rf.advanceCommitIndex()
 	}
 }
 
@@ -792,11 +932,13 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.nextIndex = make([]int, len(peers))
 	rf.matchIndex = make([]int, len(peers))
 	rf.replSignal = make([]chan struct{}, len(peers))
+
 	for i := range rf.replSignal {
 		rf.replSignal[i] = make(chan struct{}, 1) // 容量 1:多余的信号会被合并
 	}
 
 	rf.applySignal = make(chan struct{}, 1)
+	rf.snapSignal = make(chan struct{}, 1)
 	rf.lastApplied = 0
 	// 2. 磁盘恢复(3c)
 	rf.readPersist(persister.ReadRaftState())
