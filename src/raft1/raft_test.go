@@ -17,13 +17,14 @@ import (
 	"testing"
 	"time"
 
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
 // The tester generously allows solutions to complete elections in one second
 // (much more than the paper's range of timeouts).
 const RaftElectionTimeout = 1000 * time.Millisecond
 
+// 测试集群启动之后,能不能 选择出一个leader
 func TestInitialElection3A(t *testing.T) {
 	servers := 3
 	ts := makeTest(t, servers, true, false)
@@ -54,6 +55,7 @@ func TestInitialElection3A(t *testing.T) {
 	ts.checkOneLeader()
 }
 
+// leader挂了怎么办?
 func TestReElection3A(t *testing.T) {
 	servers := 3
 	ts := makeTest(t, servers, true, false)
@@ -61,33 +63,31 @@ func TestReElection3A(t *testing.T) {
 
 	tester.AnnotateTest("TestReElection3A", servers)
 	ts.Begin("Test (3A): election after network failure")
-
+	//从三个节点选一个leader
 	leader1 := ts.checkOneLeader()
 
 	// if the leader disconnects, a new one should be elected.
+	//强制网络进行分区,导致这个leader不能和其他节点进行通信,现在剩下(0,2)(1)
 	ts.g.DisconnectAll(leader1)
 	tester.AnnotateConnection(ts.g.GetConnected())
-	ts.checkOneLeader()
+	ts.checkOneLeader() //选一个新leader
 
-	// if the old leader rejoins, that shouldn't
-	// disturb the new leader. and the old leader
-	// should switch to follower.
+	//旧leader1回归,但是1不能是leader,因为用的可能已经旧了
+	//这个时候我们比较term(选举抡数)判断e新旧
 	ts.g.ConnectOne(leader1)
 	tester.AnnotateConnection(ts.g.GetConnected())
 	leader2 := ts.checkOneLeader()
 
-	// if there's no quorum, no new leader should
-	// be elected.
+	//如果只有一个节点,那么没有一个leader,
 	ts.g.DisconnectAll(leader2)
 	ts.g.DisconnectAll((leader2 + 1) % servers)
 	tester.AnnotateConnection(ts.g.GetConnected())
 	time.Sleep(2 * RaftElectionTimeout)
 
-	// check that the one connected server
-	// does not think it is the leader.
+	//因为i没有多数派
 	ts.checkNoLeader()
 
-	// if a quorum arises, it should elect a leader.
+	//加一个节点,现在两个,期望选出leader
 	ts.g.ConnectOne((leader2 + 1) % servers)
 	tester.AnnotateConnection(ts.g.GetConnected())
 	ts.checkOneLeader()
@@ -98,6 +98,7 @@ func TestReElection3A(t *testing.T) {
 	ts.checkOneLeader()
 }
 
+// 7个节点,反复随即断开三个,有没有leader?
 func TestManyElections3A(t *testing.T) {
 	servers := 7
 	ts := makeTest(t, servers, true, false)
@@ -119,8 +120,6 @@ func TestManyElections3A(t *testing.T) {
 		ts.g.DisconnectAll(i3)
 		tester.AnnotateConnection(ts.g.GetConnected())
 
-		// either the current leader should still be alive,
-		// or the remaining four should elect a new one.
 		ts.checkOneLeader()
 
 		ts.g.ConnectOne(i1)
@@ -128,6 +127,7 @@ func TestManyElections3A(t *testing.T) {
 		ts.g.ConnectOne(i3)
 		tester.AnnotateConnection(ts.g.GetConnected())
 	}
+	////同term只能有一个了leader
 	ts.checkOneLeader()
 }
 
@@ -142,13 +142,13 @@ func TestBasicAgree3B(t *testing.T) {
 	iters := 3
 	for index := 1; index < iters+1; index++ {
 		nd, _ := ts.nCommitted(index)
-		if nd > 0 {
+		if nd > 0 { //在正式commit之前不允许有提交的
 			t.Fatalf("some have committed before Start()")
 		}
 
 		xindex := ts.one(index*100, servers, false)
 		if xindex != index {
-			t.Fatalf("got index %v but expected %v", xindex, index)
+			t.Fatalf("got index %v but expected %v", xindex, index) //start返回的索引从1开始连续
 		}
 	}
 }
@@ -760,19 +760,20 @@ loop:
 		"used a reasonable number of RPCs in idle", details)
 }
 
+// 写盘,读盘,重启之后还能旧日志当选
 func TestPersist13C(t *testing.T) {
-	servers := 3
+	servers := 3 //一共三个节点
 	ts := makeTest(t, servers, true, false)
 	defer ts.cleanup()
 
 	tester.AnnotateTest("TestPersist13C", servers)
 	ts.Begin("Test (3C): basic persistence")
-
+	//提交一个命令
 	ts.one(11, servers, true)
-
+	//杀死所有的节点
 	ts.kill(ts.g.Servers())
-	ts.restart(ts.g.Servers())
-
+	ts.restart(ts.g.Servers()) //每一个进程拿到各自的bytes
+	//新leader必须知道关闭之前的命令,如果重启之后日志是空的,那么被12占了,报错
 	ts.one(12, servers, true)
 
 	leader1 := ts.checkOneLeader()
@@ -802,6 +803,7 @@ func TestPersist13C(t *testing.T) {
 	ts.one(16, servers, true)
 }
 
+// 5各副本,,反复随即重启,验证任何子集崩溃但是已经提交的不少
 func TestPersist23C(t *testing.T) {
 	servers := 5
 	ts := makeTest(t, servers, true, false)
@@ -812,13 +814,13 @@ func TestPersist23C(t *testing.T) {
 
 	index := 1
 	for iters := 0; iters < 5; iters++ {
-		ts.one(10+index, servers, true)
+		ts.one(10+index, servers, true) //5各副本提交
 		index++
 
 		leader1 := ts.checkOneLeader()
-
+		//随机杀死两个副本
 		ts.kill([]int{(leader1 + 1) % servers, (leader1 + 2) % servers})
-
+		//剩下三个还能提交
 		ts.one(10+index, servers-2, true)
 		index++
 
@@ -842,6 +844,7 @@ func TestPersist23C(t *testing.T) {
 	ts.one(1000, servers, true)
 }
 
+// 分区期间提交的东西,主节点和follower一起崩溃,重启后还不能丢
 func TestPersist33C(t *testing.T) {
 	servers := 3
 	ts := makeTest(t, servers, true, false)
@@ -870,14 +873,7 @@ func TestPersist33C(t *testing.T) {
 	ts.one(104, servers, true)
 }
 
-// Test the scenarios described in Figure 8 of the extended Raft paper. Each
-// iteration asks a leader, if there is one, to insert a command in the Raft
-// log.  If there is a leader, that leader will fail quickly with a high
-// probability (perhaps without committing the command), or crash after a while
-// with low probability (most likey committing the command).  If the number of
-// alive servers isn't enough to form a majority, perhaps start a new server.
-// The leader in a new term may try to finish replicating log entries that
-// haven't been committed yet.
+// 1000 轮，每轮都可能"Leader 刚写下日志就死"
 func TestFigure83C(t *testing.T) {
 	servers := 5
 	ts := makeTest(t, servers, true, false)

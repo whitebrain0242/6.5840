@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"6.5840/raftapi"
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
 type Test struct {
@@ -64,10 +64,10 @@ func makeTest(t *testing.T, n int, reliable bool, snapshot bool) *Test {
 	args := []string{}
 	if snapshot {
 		args = []string{"--max-raft-state=1"}
-	}
+	} /*  */
 	ts.Config = tester.MakeConfig(t, n, reliable, "raft1d", args)
-	ts.Config.SetLongDelays(true)
-	ts.Config.AddService(ts) // For RPCs from server to tester
+	ts.Config.SetLongDelays(true) //跑 Raft 测试时，断连的 RPC 最多卡7s
+	ts.Config.AddService(ts)      // For RPCs from server to tester
 	ts.g = ts.Group(tester.GRP0)
 	for i := 0; i < n; i++ {
 		ts.mksrv(i, ts.g.DaemonClnt(i))
@@ -111,6 +111,7 @@ func (ts *Test) restart(srvs []int) {
 	}
 }
 
+// todo --5s内出现leader
 func (ts *Test) checkOneLeader() int {
 	tester.AnnotateCheckerBegin("checking for a single leader")
 	for iters := 0; iters < 10; iters++ {
